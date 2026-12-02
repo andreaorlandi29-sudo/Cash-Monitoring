@@ -143,3 +143,20 @@ def test_converse_async_runs_tools_on_the_connection_thread(tools):
     assert asyncio.run(converse_async(client, "m", [], "cerca bar", tools)) == "Trovato."
     result = client.calls[1]["messages"][-1]["content"][0]["content"]
     assert not result.startswith("Errore") and "Bar" in result
+
+
+def test_merchant_spending_ignores_accents_and_filters_account(tools, tmp_path):
+    (tmp_path / "movimenti.csv").write_text(
+        "id,data,mese,conto,descrizione,categoria,importo,nota\n"
+        "1,2026-09-09,2026-09,Satispay,Open Cafè,\"Ristoranti, bar e delivery\",-3.60,\n"
+        "2,2026-10-12,2026-10,Satispay,Open Cafè,\"Ristoranti, bar e delivery\",-6.50,\n"
+        "3,2026-10-14,2026-10,Nexi,OPEN CAFE' MILANO,\"Ristoranti, bar e delivery\",-10.00,\n"
+        "4,2026-10-15,2026-10,Satispay,Esselunga,Spesa alimentare,-40.00,\n"
+    )
+    out = tools.run("spese_esercente", {"esercente": "open cafe", "conto": "Satispay", "da_mese": None, "a_mese": None})
+    assert "2 acquisti" in out and "totale 10,10 €" in out and "importo medio 5,05 €" in out
+    assert "ottobre 2026 6,50 € (1)" in out
+    everywhere = tools.run("spese_esercente", {"esercente": "Open Cafè", "conto": None, "da_mese": None, "a_mese": None})
+    assert "3 acquisti" in everywhere and "Nexi" in everywhere
+    assert "Nessun movimento" in tools.run("spese_esercente", {"esercente": "starbucks", "conto": None,
+                                                                 "da_mese": None, "a_mese": None})

@@ -88,3 +88,45 @@ def test_delete_projection(client):
     pid = conn.execute("SELECT id FROM projections").fetchone()["id"]
     _, body = client("POST", f"/previsione/{pid}/elimina")
     assert "Eliminata" in body
+
+
+@pytest.fixture
+def full_report(client):
+    d = webapp.REPORT_DIR
+    (d / "riepilogo.csv").write_text(
+        "mese,entrate,uscite,risultato,liquidita_netta,cc_iniziale,cc_finale,dep_finale,cc_quadratura\n"
+        "2026-08,3000,4000,-1000,13000,2000,2000,11000,0\n"
+        "2026-09,5000,3000,2000,14000,2000,2500,11500,0\n"
+        "2026-10,3900,5000,-1100,12900,2500,2400,10500,0\n"
+    )
+    (d / "conto_economico.csv").write_text(
+        "mese,sezione,categoria,importo\n"
+        "2026-09,Uscite,\"Ristoranti, bar e delivery\",300\n2026-10,Uscite,\"Ristoranti, bar e delivery\",450\n"
+        "2026-10,Uscite,Mutuo,624\n2026-10,Entrate,Stipendio,2950\n"
+    )
+    (d / "cassa.csv").write_text(
+        "mese,conto,voce,importo\n2026-10,Conto corrente,Stipendio,2950\n"
+        "2026-10,Conto corrente,Addebito carta Nexi,-800\n2026-10,Conto corrente,CC → Deposito,-1000\n"
+    )
+    return client
+
+
+def test_charts_page_default_period(full_report):
+    status, body = full_report("GET", "/grafici")
+    assert status.startswith("200")
+    assert body.count("<svg") == 5  # P&L, result, categories, balances, cash
+    assert "Ristoranti, bar e delivery" in body and "data-tip=" in body
+    assert "Uscite di cassa: 800 €" in body  # deposit transfer left out of cash flow
+
+
+def test_charts_page_range_and_category(full_report):
+    _, body = full_report("GET", "/grafici?dal=2026-10&al=2026-09&cat=Ristoranti%2C+bar+e+delivery")
+    assert "settembre 2026 – ottobre 2026" in body  # swapped into order
+    assert "Media 375 € al mese" in body
+    assert "+−" not in body and "−1.100 €" in body.replace("&#x27;", "'")
+
+
+def test_charts_page_without_report(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(webapp, "REPORT_DIR", tmp_path / "vuota")
+    status, body = client("GET", "/grafici")
+    assert status.startswith("200") and "non sono ancora arrivati" in body

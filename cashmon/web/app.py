@@ -13,6 +13,8 @@ Pages:
                (written each month by the scheduled report task)
   /nuova       add a spending/income entry or a future projection
   /voci        recent manual entries and pending projections, with delete
+  /grafici     monthly P&L and cash charts for a chosen period (dal/al),
+               spending by category, one category month by month
 """
 import csv
 import html
@@ -25,6 +27,7 @@ from pathlib import Path
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 from cashmon import db
+from cashmon.web import charts
 from cashmon.categorizer import CATEGORIES, TRANSFER_CATEGORIES, categorize
 from cashmon.config import BASE_DIR, DB_PATH
 from cashmon.ledger import (
@@ -94,8 +97,10 @@ def read_csv(name: str):
 
 # ---------------------------------------------------------------- layout
 CSS = """
-:root{--bg:#f6f5f2;--fg:#1d1d1b;--muted:#6b6a66;--card:#fff;--line:#e6e3dc;--ok:#2e7d4f;--bad:#b3392f;--accent:#2f5d8a}
-@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#eceae4;--muted:#a3a19a;--card:#21211f;--line:#34332f;--ok:#6cc08b;--bad:#e2766c;--accent:#7fb0e0}}
+:root{--bg:#f6f5f2;--fg:#1d1d1b;--muted:#6b6a66;--card:#fff;--line:#e6e3dc;--ok:#2e7d4f;--bad:#b3392f;--accent:#2f5d8a;
+--s1:#257de0;--s2:#f47230;--s3:#00b894;--neg:#ec4647;--grid:#e7e7e7;--axis:#c2c2c2}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#eceae4;--muted:#a3a19a;--card:#21211f;--line:#34332f;--ok:#6cc08b;--bad:#e2766c;--accent:#7fb0e0;
+--s1:#338ced;--s2:#e76624;--s3:#00a888;--neg:#eb6263;--grid:#303030;--axis:#474747}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 padding:env(safe-area-inset-top) 0 calc(72px + env(safe-area-inset-bottom))}
 main{max-width:720px;margin:0 auto;padding:16px}
@@ -121,7 +126,8 @@ nav a{flex:1;text-align:center;padding:12px 0;color:var(--muted);text-decoration
 """
 
 
-def page(title: str, body: str, active: str) -> str:
+def page(title: str, body: str, active: str, with_charts: bool = False) -> str:
+    script = f"<div id='tip'></div><script>{charts.CHART_JS}</script>" if with_charts else ""
     def link(href, label, key):
         return f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>'
     return f"""<!doctype html><html lang="it"><head><meta charset="utf-8">
@@ -129,8 +135,9 @@ def page(title: str, body: str, active: str) -> str:
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Cash Monitoring"><meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<title>{esc(title)}</title><style>{CSS}</style></head><body><main>{body}</main>
-<nav>{link("/", "Report", "report")}{link("/nuova", "Nuova voce", "nuova")}{link("/voci", "Voci", "voci")}</nav></body></html>"""
+<title>{esc(title)}</title><style>{CSS}{charts.CHART_CSS}</style></head><body><main>{body}</main>
+<nav>{link("/", "Report", "report")}{link("/grafici", "Grafici", "grafici")}{link("/nuova", "Nuova voce", "nuova")}{link("/voci", "Voci", "voci")}</nav>
+{script}</body></html>"""
 
 
 # ---------------------------------------------------------------- pages
@@ -199,6 +206,131 @@ def report_page(query) -> str:
                               for r in prev_rows)
                     + "</table><p class='muted'>Voci fisse più 900 € al mese di spese variabili. Le previsioni straordinarie che inserisci qui o nel bot non sono ancora incluse in questa tabella.</p>")
     return page("Report", "".join(body), "report")
+
+
+def _period(months, query):
+    """Returns (dal, al, preset) from the query, defaulting to the last 12 months."""
+    presets = {"3": 3, "6": 6, "12": 12}
+    preset = query.get("p", [""])[0]
+    last = months[-1]
+    if preset in presets:
+        return months[max(0, len(months) - presets[preset])], last, preset
+    if preset == "anno":
+        return next(m for m in months if m[:4] == last[:4]), last, preset
+    if preset == "tutto":
+        return months[0], last, preset
+    dal = query.get("dal", [""])[0]
+    al = query.get("al", [""])[0]
+    if dal in months and al in months:
+        if dal > al:
+            dal, al = al, dal
+        return dal, al, ""
+    return months[max(0, len(months) - 12)], last, "12"
+
+
+def charts_page(query) -> str:
+    riepilogo = read_csv("riepilogo")
+    if not riepilogo:
+        return page("Grafici", "<h1>Grafici</h1><p class='muted'>I dati del report non sono ancora arrivati.</p>", "grafici")
+    months = [r["mese"] for r in riepilogo]
+    dal, al, preset = _period(months, query)
+    sel = [r for r in riepilogo if dal <= r["mese"] <= al]
+    ms = [r["mese"] for r in sel]
+    ce = [r for r in read_csv("conto_economico") if dal <= r["mese"] <= al]
+    spend_cats = sorted({r["categoria"] for r in read_csv("conto_economico") if r["sezione"] == "Uscite"})
+    cat = query.get("cat", [""])[0]
+    if cat not in spend_cats:
+        cat = ""
+
+    def opts(selected):
+        return "".join(f"<option value='{esc(m)}' {'selected' if m == selected else ''}>{esc(month_label(m))}</option>"
+                       for m in months)
+    cat_opts = "<option value=''>— nessuna —</option>" + "".join(
+        f"<option {'selected' if c == cat else ''}>{esc(c)}</option>" for c in spend_cats)
+    cat_q = f"&cat={urllib.parse.quote(cat)}" if cat else ""
+    preset_links = "".join(
+        f"<a href='/grafici?p={k}{cat_q}' class='{'on' if preset == k else ''}'>{lbl}</a>"
+        for k, lbl in (("3", "3 mesi"), ("6", "6 mesi"), ("12", "12 mesi"), ("anno", f"Anno {months[-1][:4]}"), ("tutto", "Tutto")))
+    title = month_label(dal) if dal == al else f"{month_label(dal)} – {month_label(al)}"
+    body = [f"""<h1>Grafici</h1><div class='muted'>{esc(title)}</div>
+<form method="get" action="/grafici" style="margin-top:10px">
+<div class="filters"><div><label for="dal">Dal</label><select id="dal" name="dal" onchange="this.form.submit()">{opts(dal)}</select></div>
+<div><label for="al">Al</label><select id="al" name="al" onchange="this.form.submit()">{opts(al)}</select></div></div>
+<label for="cat">Una categoria mese per mese</label><select id="cat" name="cat" onchange="this.form.submit()">{cat_opts}</select>
+</form><div class="presets">{preset_links}</div>"""]
+
+    entrate = [float(r["entrate"]) for r in sel]
+    uscite = [float(r["uscite"]) for r in sel]
+    risultato = [float(r["risultato"]) for r in sel]
+    idx = months.index(dal)
+    start_liq = float(riepilogo[idx - 1]["liquidita_netta"]) if idx > 0 else None
+    end_liq = float(sel[-1]["liquidita_netta"])
+    var_liq = (f"<div class='muted'><span class='{'ok' if end_liq >= start_liq else 'bad'}'>{signed(end_liq - start_liq)}</span> "
+               f"nel periodo</div>") if start_liq is not None else ""
+    tot_res = sum(risultato)
+    body.append(f"""<div class="grid" style="margin-top:12px">
+<div class="card"><div class="muted">Entrate</div><div class="big">{eur(sum(entrate))}</div></div>
+<div class="card"><div class="muted">Spese (competenza)</div><div class="big">{eur(sum(uscite))}</div></div>
+<div class="card"><div class="muted">Risultato</div><div class="big {'ok' if tot_res >= 0 else 'bad'}">{signed(tot_res)}</div></div>
+<div class="card"><div class="muted">Liquidità netta a fine periodo</div><div class="big">{eur(end_liq)}</div>{var_liq}</div></div>""")
+
+    body.append(charts.columns(
+        "Conto economico mese per mese", ms,
+        [("Entrate", entrate, "--s1"), ("Spese", uscite, "--s2")],
+        subtitle="Per competenza: una spesa con carta conta nel mese dell'acquisto.",
+        extra_tip=lambda i: f"Risultato: {signed(risultato[i])}"))
+    body.append(charts.columns(
+        "Risultato del mese", ms, [("Risultato", risultato, "--s1")],
+        subtitle="Entrate meno spese. In rosso i mesi in perdita.",
+        color_for=lambda v: "--s1" if v >= 0 else "--neg"))
+
+    totals = {}
+    for r in ce:
+        if r["sezione"] == "Uscite":
+            totals[r["categoria"]] = totals.get(r["categoria"], 0.0) + float(r["importo"])
+    ranked = sorted(((c, v) for c, v in totals.items() if v > 0.5), key=lambda x: -x[1])
+    if ranked:
+        top, rest = ranked[:10], ranked[10:]
+        if rest:
+            top.append((f"Altre ({len(rest)})", sum(v for _, v in rest)))
+        n = len(ms)
+        tips = [f"{c}|{eur(v, 2)} nel periodo|{eur(v / n)} al mese in media" for c, v in top]
+        body.append(charts.hbars("Spese per categoria", top, subtitle=f"Totale del periodo, {n} mes{'e' if n == 1 else 'i'}.", tips=tips))
+
+    if cat:
+        by = {m: 0.0 for m in ms}
+        for r in ce:
+            if r["categoria"] == cat and r["sezione"] == "Uscite":
+                by[r["mese"]] += float(r["importo"])
+        vals = [by[m] for m in ms]
+        avg = sum(vals) / len(vals) if vals else 0
+        body.append(charts.columns(cat, ms, [(cat, vals, "--s1")], subtitle=f"Media {eur(avg)} al mese nel periodo."))
+
+    body.append(charts.lines(
+        "Saldi a fine mese", ms,
+        [("Conto corrente", [float(r["cc_finale"]) for r in sel], "--s1"),
+         ("Deposito", [float(r["dep_finale"]) for r in sel], "--s2"),
+         ("Liquidità netta", [float(r["liquidita_netta"]) for r in sel], "--s3")],
+        subtitle="Liquidità netta = conti + Satispay + Krak − carta Nexi e rate ancora da pagare."))
+
+    cash_in = {m: 0.0 for m in ms}
+    cash_out = {m: 0.0 for m in ms}
+    for r in read_csv("cassa"):
+        if r["conto"] != "Conto corrente" or r["mese"] not in cash_in or "Deposito" in r["voce"]:
+            continue
+        v = float(r["importo"])
+        if v >= 0:
+            cash_in[r["mese"]] += v
+        else:
+            cash_out[r["mese"]] -= v
+    if any(cash_in.values()) or any(cash_out.values()):
+        body.append(charts.columns(
+            "Cassa del conto corrente", ms,
+            [("Entrate di cassa", [cash_in[m] for m in ms], "--s1"), ("Uscite di cassa", [cash_out[m] for m in ms], "--s2")],
+            subtitle="Quando i soldi entrano ed escono davvero dal conto (carta Nexi a 60 giorni, ricariche). "
+                     "Esclusi i giri col conto deposito.",
+            extra_tip=lambda i: f"Netto: {signed(cash_in[ms[i]] - cash_out[ms[i]])}"))
+    return page("Grafici", "".join(body), "grafici", with_charts=True)
 
 
 def form_page(conn, flash: str = "", error: str = "") -> str:
@@ -336,6 +468,8 @@ def make_app(db_path: str = DB_PATH):
 
         if path == "/":
             return respond("200 OK", report_page(query))
+        if path == "/grafici":
+            return respond("200 OK", charts_page(query))
         if path == "/nuova":
             return respond("200 OK", form_page(conn))
         if path == "/voci":

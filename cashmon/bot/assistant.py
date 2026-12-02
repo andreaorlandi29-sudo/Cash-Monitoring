@@ -20,6 +20,8 @@ fake one in the tests).
 import asyncio
 import csv
 import logging
+import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +61,23 @@ def _euro(value: str) -> float:
 
 def _fmt(euros: float) -> str:
     return format_eur(round(euros * 100))
+
+
+def _norm(text: str) -> str:
+    """'Open Cafè' -> 'open cafe': no accents, no punctuation, single spaces."""
+    t = unicodedata.normalize("NFKD", text or "")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", t).split())
+
+
+def _matches(query: str, *texts: str) -> bool:
+    """Every word of the query appears in the text (any order, accents ignored)."""
+    words = _norm(query).split()
+    hay = " ".join(_norm(t) for t in texts if t)
+    return all(w in hay for w in words)
+
+
+ACCOUNTS = ["CC", "Deposito", "Nexi", "Satispay", "Krak", "PayPal", "Amazon", "Welfare"]
 
 
 TOOLS = [
@@ -122,8 +141,28 @@ TOOLS = [
                 "testo": {"type": ["string", "null"]},
                 "mese": {"type": ["string", "null"], "description": "YYYY-MM"},
                 "categoria": {"type": ["string", "null"]},
+                "conto": {"type": ["string", "null"], "enum": ACCOUNTS + [None]},
             },
-            "required": ["testo", "mese", "categoria"],
+            "required": ["testo", "mese", "categoria", "conto"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "spese_esercente",
+        "description": (
+            "Quanto ho speso in un esercizio o con un fornitore (es. 'Open Cafè', 'Esselunga', 'Q8', 'Amazon'): "
+            "totale, numero di acquisti, importo medio, mese per mese e su quale conto/carta. Il nome può essere "
+            "parziale e senza accenti. Usa 'conto' solo se l'utente lo specifica (es. 'con Satispay')."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "esercente": {"type": "string"},
+                "conto": {"type": ["string", "null"], "enum": ACCOUNTS + [None]},
+                "da_mese": {"type": ["string", "null"], "description": "YYYY-MM"},
+                "a_mese": {"type": ["string", "null"], "description": "YYYY-MM"},
+            },
+            "required": ["esercente", "conto", "da_mese", "a_mese"],
             "additionalProperties": False,
         },
     },
@@ -224,6 +263,9 @@ def system_prompt(today: str) -> str:
         "Regole:\n"
         "- Ogni cifra che dai deve venire da uno strumento. Non inventare e non stimare a memoria.\n"
         "- Per domande su saldi futuri usa previsione_saldo; per 'quanto ho' usa saldo_attuale.\n"
+        "- Per 'quanto ho speso da/al/in <esercizio>' usa spese_esercente; se non trova nulla riprova con una "
+        "parola sola del nome prima di dire che non c'è. Se l'utente dice 'il bar al lavoro' o simili e non sai "
+        "il nome, chiediglielo.\n"
         "- Se una domanda riguarda un mese non ancora chiuso nel report, dillo e offri quello che c'è "
         "(movimenti inseriti a mano, previsione).\n"
         "- Prima di eliminare qualcosa, se l'utente non l'ha detto in modo esplicito, chiedi conferma.\n"
@@ -360,40 +402,80 @@ class AssistantTools:
         lines.append(f"Totale {_fmt(total)}, media mensile {_fmt(total / len(months))} su {len(months)} mesi")
         return "\n".join(lines)
 
-    def t_cerca_movimenti(self, testo=None, mese=None, categoria=None) -> str:
-        m = _month(mese)
-        t = (testo or "").lower()
-        c = (categoria or "").lower()
-        found = []
+    def _movements(self, testo=None, conto=None, categoria=None, lo="0000-00", hi="9999-99"):
+        """Report movements plus entries typed in the bot after the last report
+        month, filtered; accents and punctuation are ignored when matching."""
+        out = []
         for r in self._csv("movimenti"):
-            if m and r["mese"] != m:
-                continue
-            if t and t not in r["descrizione"].lower() and t not in (r.get("nota") or "").lower():
-                continue
-            if c and c not in r["categoria"].lower():
-                continue
-            note = f" ({r['nota']})" if r.get("nota") else ""
-            found.append((r["data"], f"{r['data']} {r['conto']}: {r['descrizione']}{note} {_fmt(_euro(r['importo']))} [{r['categoria']}]",
-                          _euro(r["importo"])))
+            out.append({"data": r["data"], "conto": r["conto"], "descrizione": r["descrizione"],
+                        "nota": r.get("nota") or "", "categoria": r["categoria"], "euro": _euro(r["importo"]), "id": None})
         for r in self._manual_since(self._report_end()):
-            if m and r["date"][:7] != m:
+            out.append({"data": r["date"], "conto": "Satispay" if r["source"] == "satispay" else "CC",
+                        "descrizione": r["description"], "nota": "", "categoria": r["category"] or "da categorizzare",
+                        "euro": r["amount_cents"] / 100, "id": r["id"]})
+        keep = []
+        for r in out:
+            if not (lo <= r["data"][:7] <= hi):
                 continue
-            if t and t not in r["description"].lower():
+            if conto and _norm(conto) != _norm(r["conto"]):
                 continue
-            if c and c not in (r["category"] or "").lower():
+            if testo and not _matches(testo, r["descrizione"], r["nota"]):
                 continue
-            found.append((r["date"], f"{r['date']} inserito nel bot #{r['id']}: {r['description']} "
-                                      f"{format_eur(r['amount_cents'])} [{r['category'] or 'da categorizzare'}]",
-                          r["amount_cents"] / 100))
+            if categoria and not _matches(categoria, r["categoria"]):
+                continue
+            keep.append(r)
+        keep.sort(key=lambda r: r["data"])
+        return keep
+
+    @staticmethod
+    def _line(r) -> str:
+        note = f" ({r['nota']})" if r["nota"] else ""
+        origin = f"inserito nel bot #{r['id']}" if r["id"] else r["conto"]
+        return f"{r['data']} {origin}: {r['descrizione']}{note} {_fmt(r['euro'])} [{r['categoria']}]"
+
+    def t_cerca_movimenti(self, testo=None, mese=None, categoria=None, conto=None) -> str:
+        m = _month(mese)
+        found = self._movements(testo, conto, categoria, m or "0000-00", m or "9999-99")
         if not found:
             return "Nessun movimento trovato."
-        found.sort(key=lambda x: x[0])
-        total = sum(x[2] for x in found)
-        head = f"{len(found)} movimenti, totale {_fmt(total)}"
-        shown = found[-MAX_ROWS:]
+        head = f"{len(found)} movimenti, totale {_fmt(sum(r['euro'] for r in found))}"
         if len(found) > MAX_ROWS:
             head += f" (mostro gli ultimi {MAX_ROWS})"
-        return head + "\n" + "\n".join(x[1] for x in shown)
+        return head + "\n" + "\n".join(self._line(r) for r in found[-MAX_ROWS:])
+
+    def t_spese_esercente(self, esercente, conto=None, da_mese=None, a_mese=None) -> str:
+        found = self._movements(esercente, conto, None, _month(da_mese) or "0000-00", _month(a_mese) or "9999-99")
+        if not found:
+            where = f" su {conto}" if conto else ""
+            return f"Nessun movimento che contenga '{esercente}'{where} nel periodo."
+        spese = [r for r in found if r["euro"] < 0]
+        entrate = [r for r in found if r["euro"] > 0]
+        names = defaultdict(int)
+        accounts = defaultdict(float)
+        by_month = defaultdict(lambda: [0.0, 0])
+        for r in spese:
+            names[r["descrizione"]] += 1
+            accounts[r["conto"]] += r["euro"]
+            by_month[r["data"][:7]][0] += r["euro"]
+            by_month[r["data"][:7]][1] += 1
+        lines = []
+        if spese:
+            total = sum(r["euro"] for r in spese)
+            months = sorted(by_month)
+            lines.append(
+                f"Spese: {len(spese)} acquisti dal {spese[0]['data']} al {spese[-1]['data']}, totale {_fmt(-total)}, "
+                f"importo medio {_fmt(-total / len(spese))}, media mensile {_fmt(-total / len(months))} su {len(months)} mesi con acquisti"
+            )
+            lines.append("Per mese: " + "; ".join(
+                f"{rf.month_label(m)} {_fmt(-by_month[m][0])} ({by_month[m][1]})" for m in months))
+            lines.append("Per conto: " + "; ".join(f"{a} {_fmt(-v)}" for a, v in sorted(accounts.items(), key=lambda x: x[1])))
+            lines.append("Nomi trovati: " + "; ".join(f"{n} ({c})" for n, c in sorted(names.items(), key=lambda x: -x[1])[:8]))
+        if entrate:
+            lines.append(f"Entrate/rimborsi dallo stesso nome: {len(entrate)}, totale {_fmt(sum(r['euro'] for r in entrate))}")
+        end = self._report_end()
+        if end:
+            lines.append(f"Dati completi fino al {end}; dopo, solo quello che è stato inserito nel bot.")
+        return "\n".join(lines)
 
     def t_elenca_previsioni(self) -> str:
         rows = ledger.list_projections(self.conn)
