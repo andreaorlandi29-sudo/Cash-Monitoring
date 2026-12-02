@@ -289,3 +289,21 @@ def test_delete_transaction_refuses_a_row_matched_to_a_projection(seeded_conn, a
     assert delete_transaction(seeded_conn, result.transaction_id) is False
     row = seeded_conn.execute("SELECT id FROM transactions WHERE id = ?", (result.transaction_id,)).fetchone()
     assert row is not None
+
+
+def test_total_forecast_includes_every_account(seeded_conn, account_id):
+    from cashmon.ledger import add_projection, add_transaction, total_forecast_at, total_forecast_breakdown
+
+    seeded_conn.execute(
+        "INSERT INTO accounts (name, initial_balance_cents, initial_balance_date) VALUES (?, ?, ?)",
+        ("Deposito", 500_000, "2026-01-01"),
+    )
+    seeded_conn.commit()
+    add_transaction(seeded_conn, "2026-02-01", -20_000, "Spesa", "telegram", account_id, dedupe=False)
+    add_projection(seeded_conn, "2026-03-01", -10_000, "Regalo")
+
+    result = total_forecast_breakdown(seeded_conn, "2026-02-10", "2026-03-31", account_id, "Utenze")
+    assert dict(result["accounts"]) == {"Test Account": 980_000, "Deposito": 500_000}
+    assert result["balance_today_cents"] == 1_480_000
+    assert result["total_cents"] == 1_470_000
+    assert total_forecast_at(seeded_conn, "2026-03-31", account_id) == 1_470_000

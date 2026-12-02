@@ -377,3 +377,37 @@ def forecast_breakdown(
         "category_estimate_cents": category_estimate_cents,
         "total_cents": balance_today_cents + projections_cents + category_estimate_cents,
     }
+
+
+def total_forecast_breakdown(
+    conn: sqlite3.Connection,
+    today: str,
+    target_date: str,
+    checking_account_id: int,
+    category: str,
+    months_lookback: int = 6,
+) -> dict:
+    """Same as forecast_breakdown, but starting from the total of every
+    tracked account (checking + linked deposit, ...) instead of the checking
+    account alone. Projections are counted once, and the category estimate is
+    still based on the checking account, which is where those bills are paid.
+    Adds "accounts": [(name, balance_today_cents), ...] for the reply."""
+    result = forecast_breakdown(conn, today, target_date, checking_account_id, category, months_lookback)
+    accounts = [(acc["name"], balance_at(conn, today, acc["id"])) for acc in list_accounts(conn)]
+    total_today = sum(cents for _, cents in accounts)
+    result["accounts"] = accounts
+    result["balance_today_cents"] = total_today
+    result["total_cents"] = total_today + result["projections_cents"] + result["category_estimate_cents"]
+    return result
+
+
+def total_forecast_at(conn: sqlite3.Connection, date: str, checking_account_id: int) -> int:
+    """forecast_at for the checking account plus the real balance of every
+    other tracked account (projections are not tagged to an account, so they
+    are applied once, through the checking account)."""
+    others = sum(
+        balance_at(conn, get_last_actual_date(conn, acc["id"]), acc["id"])
+        for acc in list_accounts(conn)
+        if acc["id"] != checking_account_id
+    )
+    return forecast_at(conn, date, checking_account_id) + others

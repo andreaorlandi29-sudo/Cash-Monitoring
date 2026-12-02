@@ -97,6 +97,8 @@ from cashmon.ledger import (
     delete_projection,
     delete_transaction,
     forecast_at,
+    total_forecast_at,
+    total_forecast_breakdown,
     forecast_breakdown,
     get_account_id,
     list_accounts,
@@ -184,9 +186,9 @@ async def proiezione(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await update.effective_message.reply_text("Uso: /proiezione [giorni]")
             return
     target_date = (date.today() + timedelta(days=days)).isoformat()
-    cents = forecast_at(conn, target_date, account_id)
+    cents = total_forecast_at(conn, target_date, account_id)
     await update.effective_message.reply_text(
-        f"Saldo previsto tra {days} giorni ({target_date}) sul conto corrente: {format_eur(cents)}"
+        f"Saldo totale previsto tra {days} giorni ({target_date}), conto corrente + deposito: {format_eur(cents)}"
     )
 
 
@@ -365,9 +367,14 @@ async def send_balance_forecast(update: Update, context: ContextTypes.DEFAULT_TY
 
     conn = context.bot_data["conn"]
     account_id = context.bot_data["checking_account_id"]
-    result = forecast_breakdown(conn, date.today().isoformat(), target_date, account_id, BALANCE_FORECAST_CATEGORY)
+    result = total_forecast_breakdown(conn, date.today().isoformat(), target_date, account_id, BALANCE_FORECAST_CATEGORY)
 
-    lines = [f"Saldo oggi: {format_eur(result['balance_today_cents'])}"]
+    lines = []
+    if len(result["accounts"]) > 1:
+        lines += [f"{name} oggi: {format_eur(cents)}" for name, cents in result["accounts"]]
+        lines.append(f"Totale oggi: {format_eur(result['balance_today_cents'])}")
+    else:
+        lines.append(f"Saldo oggi: {format_eur(result['balance_today_cents'])}")
     if result["projections_cents"]:
         lines.append(f"Previsioni inserite: {format_eur(result['projections_cents'])}")
     basis = result["category_avg_basis_months"]
@@ -380,7 +387,7 @@ async def send_balance_forecast(update: Update, context: ContextTypes.DEFAULT_TY
         )
     elif result["category_gap_months"] and basis == 0:
         lines.append(f"({result['category']}: nessuno storico ancora per stimarla)")
-    lines.append(f"Previsione al {target_date}: {format_eur(result['total_cents'])}")
+    lines.append(f"Previsione al {target_date} (totale di tutti i conti): {format_eur(result['total_cents'])}")
     await update.effective_message.reply_text("\n".join(lines))
 
 
