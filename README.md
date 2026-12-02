@@ -385,6 +385,17 @@ dallo stesso flusso di categorizzazione.
   il parser: confronta sempre i totali importati con quelli stampati
   sull'estratto (vedi sopra) dopo il primo import di un nuovo mese.
 
+## Previsione del saldo nel bot
+
+Se esiste `data/report/` (scritto dal report mensile, oppure il percorso in
+`CASHMON_REPORT_DIR`), "previsione saldo al …" e `/proiezione` usano la stessa
+base del report: liquidità netta dell'ultimo mese chiuso (conto corrente +
+deposito + Satispay + Krak − carta Nexi da addebitare − rate PayPal/Amazon),
+più il risultato previsto di ogni mese del piano (`previsione.csv`), più le
+voci straordinarie inserite nel bot o nella web app con data successiva.
+Le previsioni con data già coperta dal report vengono ignorate. Senza report
+il bot torna al calcolo sui soli saldi importati.
+
 ## Web app privata (iPhone)
 
 `cashmon/web/app.py` è una piccola web app (solo libreria standard) che gira sul Mac mini accanto al bot e usa lo stesso database:

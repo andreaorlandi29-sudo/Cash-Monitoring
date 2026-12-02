@@ -107,6 +107,7 @@ from cashmon.ledger import (
     update_projection,
 )
 from cashmon.seed import DEFAULT_ACCOUNT_NAME
+from cashmon.report_forecast import format_report_forecast, report_available, report_forecast
 
 MAX_UNMATCHED_IN_REPLY = 15
 
@@ -186,6 +187,9 @@ async def proiezione(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await update.effective_message.reply_text("Uso: /proiezione [giorni]")
             return
     target_date = (date.today() + timedelta(days=days)).isoformat()
+    if report_available(app_config.REPORT_DIR):
+        await send_balance_forecast(update, context, target_date)
+        return
     cents = total_forecast_at(conn, target_date, account_id)
     await update.effective_message.reply_text(
         f"Saldo totale previsto tra {days} giorni ({target_date}), conto corrente + deposito: {format_eur(cents)}"
@@ -366,6 +370,11 @@ async def send_balance_forecast(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     conn = context.bot_data["conn"]
+    if report_available(app_config.REPORT_DIR):
+        result = report_forecast(conn, app_config.REPORT_DIR, target_date)
+        await update.effective_message.reply_text(format_report_forecast(result, target_date))
+        return
+
     account_id = context.bot_data["checking_account_id"]
     result = total_forecast_breakdown(conn, date.today().isoformat(), target_date, account_id, BALANCE_FORECAST_CATEGORY)
 
@@ -612,7 +621,7 @@ async def _register_bot_commands(application: Application) -> None:
             BotCommand("start", "Comandi e formati disponibili"),
             BotCommand("help", "Uguale a /start"),
             BotCommand("saldo", "Saldo di ogni conto e patrimonio totale"),
-            BotCommand("proiezione", "Saldo previsto tra N giorni (conto corrente)"),
+            BotCommand("proiezione", "Saldo totale previsto tra N giorni"),
             BotCommand("categorizza", "Categorizza le spese in sospeso"),
             BotCommand("previsioni", "Elenca le previsioni in sospeso"),
             BotCommand("riconcilia", "Controlla i movimenti inseriti a mano senza riscontro sull'estratto conto"),
