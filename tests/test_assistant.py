@@ -127,3 +127,19 @@ def test_converse_runs_tools_then_answers(tools):
     assert second[0]["content"] == "ciao"  # history passed along
     assert "13.250,00 €" in second[-1]["content"][0]["content"]  # tool result fed back
     assert len(history) == 2  # caller's history untouched
+
+
+def test_converse_async_runs_tools_on_the_connection_thread(tools):
+    """Regression: the bot's SQLite connection belongs to the event-loop
+    thread, so tools must not run inside the worker thread of the API call."""
+    import asyncio
+    from cashmon.bot.assistant import converse_async
+    tools.run("registra_movimento", {"tipo": "spesa", "importo_euro": 5, "descrizione": "Bar",
+                                     "data": "2026-12-01", "satispay": False, "categoria": "Svago"})
+    client = FakeClient([
+        [_tool("cerca_movimenti", {"testo": "bar", "mese": None, "categoria": None})],
+        [_text("Trovato.")],
+    ])
+    assert asyncio.run(converse_async(client, "m", [], "cerca bar", tools)) == "Trovato."
+    result = client.calls[1]["messages"][-1]["content"][0]["content"]
+    assert not result.startswith("Errore") and "Bar" in result

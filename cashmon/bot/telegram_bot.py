@@ -492,7 +492,7 @@ async def try_conversational_fallback(update: Update, context: ContextTypes.DEFA
         if client is None:
             client = anthropic.Anthropic(api_key=app_config.ANTHROPIC_API_KEY)
             context.bot_data["anthropic_client"] = client
-        reply = await asyncio.to_thread(assistant.converse, client, app_config.NLU_MODEL, history, text, tools)
+        reply = await assistant.converse_async(client, app_config.NLU_MODEL, history, text, tools)
     except Exception:
         logger.exception("Assistente conversazionale non disponibile")
         return False

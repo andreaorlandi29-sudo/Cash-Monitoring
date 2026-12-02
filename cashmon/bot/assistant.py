@@ -17,7 +17,9 @@ tools against SQLite + the report CSVs, and converse() runs the tool loop
 against any client exposing messages.create (the real Anthropic client, or a
 fake one in the tests).
 """
+import asyncio
 import csv
+import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +31,8 @@ from cashmon.categorizer import CATEGORIES, categorize
 from cashmon import report_forecast as rf
 
 MAX_ROWS = 25
+
+logger = logging.getLogger(__name__)
 
 MONTHS_IT = {name: i for i, name in enumerate(rf.MONTHS_IT) if name}
 
@@ -280,6 +284,7 @@ class AssistantTools:
         try:
             return handler(**args)
         except Exception as exc:  # reported back to the model, which tells the user
+            logger.exception("Strumento %s fallito", name)
             return f"Errore: {exc}"
 
     # ---------- read tools ----------
@@ -442,24 +447,50 @@ class AssistantTools:
             else f"Movimento #{numero} non trovato o non eliminabile (solo quelli inseriti a mano)."
 
 
+def _reply_or_tools(response, messages: list, tools: "AssistantTools") -> Optional[str]:
+    """Returns the final text if Claude answered, otherwise runs the requested
+    tools and appends the exchange to `messages` (returns None)."""
+    tool_uses = [b for b in response.content if b.type == "tool_use"]
+    if not tool_uses:
+        return "".join(b.text for b in response.content if b.type == "text").strip() or "Fatto."
+    messages.append({"role": "assistant", "content": response.content})
+    messages.append({
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": b.id, "content": tools.run(b.name, dict(b.input))}
+            for b in tool_uses
+        ],
+    })
+    return None
+
+
+LOST = "Mi sono perso nei calcoli: puoi riformulare la domanda?"
+
+
+def _request(model: str, messages: list, tools: "AssistantTools") -> dict:
+    return dict(model=model, max_tokens=1500, system=system_prompt(tools.today), tools=TOOLS, messages=messages)
+
+
 def converse(client, model: str, history: list, text: str, tools: AssistantTools, max_steps: int = 8) -> str:
     """Runs one user turn. `history` holds earlier plain-text turns
     ([{"role": "user"|"assistant", "content": str}, ...]); it is not modified.
     Returns the assistant's reply text."""
     messages = list(history) + [{"role": "user", "content": text}]
     for _ in range(max_steps):
-        response = client.messages.create(
-            model=model, max_tokens=1500, system=system_prompt(tools.today), tools=TOOLS, messages=messages,
-        )
-        tool_uses = [b for b in response.content if b.type == "tool_use"]
-        if not tool_uses:
-            return "".join(b.text for b in response.content if b.type == "text").strip() or "Fatto."
-        messages.append({"role": "assistant", "content": response.content})
-        messages.append({
-            "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": b.id, "content": tools.run(b.name, dict(b.input))}
-                for b in tool_uses
-            ],
-        })
-    return "Mi sono perso nei calcoli: puoi riformulare la domanda?"
+        reply = _reply_or_tools(client.messages.create(**_request(model, messages, tools)), messages, tools)
+        if reply is not None:
+            return reply
+    return LOST
+
+
+async def converse_async(client, model: str, history: list, text: str, tools: AssistantTools, max_steps: int = 8) -> str:
+    """Same as converse, for the bot's event loop: only the network call goes
+    to a worker thread, the tools run here, on the thread that owns the SQLite
+    connection (sqlite3 refuses a connection created on another thread)."""
+    messages = list(history) + [{"role": "user", "content": text}]
+    for _ in range(max_steps):
+        response = await asyncio.to_thread(lambda: client.messages.create(**_request(model, messages, tools)))
+        reply = _reply_or_tools(response, messages, tools)
+        if reply is not None:
+            return reply
+    return LOST
