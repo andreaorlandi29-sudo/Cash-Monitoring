@@ -51,20 +51,25 @@ Free text:
                                   replaces projection #3's fields entirely
                                   (not a partial edit)
 
-If none of the above match, and ANTHROPIC_API_KEY is set, the message falls
-through to cashmon.bot.nlu: a conversational fallback that asks Claude to
-extract the same structured intent from freer Italian phrasing (see
-try_conversational_fallback). Without that key, an unmatched message just
-gets the rigid-format help text -- the bot still works exactly as before.
+Anything else, when ANTHROPIC_API_KEY is set, goes to the conversational
+assistant (cashmon.bot.assistant): Claude answers in plain Italian using tools
+on the bot database and the monthly report (balances, forecast, spending by
+month and category, movement search, recording and editing entries), and
+remembers the last few exchanges of the chat. Without the key, an unmatched
+message gets the fixed-format help text.
 
 If the description doesn't match any categorization rule, the bot asks which
 category it is via inline buttons, and remembers the answer for next time.
 """
+import asyncio
 import logging
 import tempfile
+import time
 from datetime import date, datetime, timedelta
 
+import anthropic
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -77,7 +82,7 @@ from telegram.ext import (
 from cashmon import config as app_config
 from cashmon import db
 from cashmon import reconcile as reconcile_module
-from cashmon.bot import nlu
+from cashmon.bot import assistant
 from cashmon.bot.entry_parsing import (
     parse_balance_forecast_request,
     parse_entry,
@@ -142,13 +147,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "Ciao! Il tuo chat id è: "
         f"{update.effective_chat.id}\n\n"
+        "Puoi scrivermi come parleresti a una persona, ad esempio:\n"
+        "«ho speso 23 euro di benzina»\n"
+        "«quanto ho speso al ristorante a ottobre?»\n"
+        "«quanto avrò a fine anno? e a giugno?»\n"
+        "«a marzo ho 800 euro di dentista»\n"
+        "«quali previsioni ho inserito?»\n\n"
         "Comandi:\n"
         "/saldo - saldo attuale\n"
         "/proiezione [giorni] - saldo previsto\n"
         "/categorizza - smaltisci le spese senza categoria una alla volta\n"
         "/previsioni - elenca le previsioni in sospeso (con i numeri per modificarle/eliminarle)\n"
         "/riconcilia - controlla i movimenti inseriti a mano senza riscontro sull'estratto conto\n\n"
-        "Per registrare un movimento scrivi ad es.:\n"
+        "Funzionano anche i formati veloci:\n"
         "spesa 12,50 Esselunga\n"
         "entrata 1200 Stipendio\n"
         "satispay spesa 12,50 Bar\n"
@@ -168,6 +179,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def saldo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     conn = context.bot_data["conn"]
     today = date.today().isoformat()
+    if report_available(app_config.REPORT_DIR):
+        tools = assistant.AssistantTools(conn, app_config.REPORT_DIR, context.bot_data["checking_account_id"], today)
+        await update.effective_message.reply_text(tools.t_saldo_attuale())
+        return
     accounts = list_accounts(conn)
     lines = [f"{acc['name']}: {format_eur(balance_at(conn, today, acc['id']))}" for acc in accounts]
     if len(accounts) > 1:
@@ -436,63 +451,59 @@ async def record_transaction(
 
 
 RIGID_FORMAT_HELP = (
-    'Non ho capito. Usa il formato: "spesa 12,50 Esselunga", "entrata 1200 Stipendio", '
+    'Non riesco a usare l\'assistente in questo momento, quindi capisco solo i formati fissi: "spesa 12,50 Esselunga", "entrata 1200 Stipendio", '
     '"satispay spesa 12,50 Bar" / "satispay entrata 20 da Mario", '
     '"previsione spesa 150 il 2026-10-05 Rata condominio", "previsione saldo al 2026-12-01", '
     '"previsione elimina <numero>" oppure "previsione modifica <numero> spesa|entrata <importo> il <data> <descrizione>", '
     'oppure "movimento elimina <numero>" per correggere un movimento inserito a mano. '
-    "Usa /previsioni o /riconcilia per vedere i numeri. Puoi anche scrivere più liberamente, es. "
-    '"ho speso 12 euro da Esselunga" o "quanto avrò a dicembre?".'
+    "Usa /previsioni o /riconcilia per vedere i numeri."
 )
 
 
+CONVERSATION_IDLE_SECONDS = 30 * 60
+CONVERSATION_MAX_MESSAGES = 16
+
+
 async def try_conversational_fallback(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-    """Last resort when none of the rigid formats match: asks Claude to
-    extract the same structured intent from free Italian phrasing. Returns
-    True if it handled the message (recognized or not), False if the
-    fallback itself is unavailable (no API key, or the call failed) and the
-    caller should show the plain rigid-format help instead."""
+    """Everything that isn't a quick fixed format goes to the conversational
+    assistant (cashmon.bot.assistant): Claude answers in plain Italian, using
+    tools on the bot database and the monthly report, and remembers the last
+    few exchanges of this chat (reset after 30 minutes of silence). Returns
+    False if the assistant is unavailable (no API key, or the call failed) so
+    the caller can show the fixed-format help instead."""
     if not app_config.ANTHROPIC_API_KEY:
         return False
 
+    now = time.time()
+    chat = context.chat_data
+    if now - chat.get("assistant_last", 0) > CONVERSATION_IDLE_SECONDS:
+        chat["assistant_history"] = []
+    history = chat.get("assistant_history", [])
+
+    tools = assistant.AssistantTools(
+        conn=context.bot_data["conn"],
+        report_dir=app_config.REPORT_DIR,
+        checking_account_id=context.bot_data["checking_account_id"],
+        today=date.today().isoformat(),
+    )
     try:
-        result = nlu.interpret(text, date.today().isoformat())
+        await update.effective_chat.send_action(ChatAction.TYPING)
+        client = context.bot_data.get("anthropic_client")
+        if client is None:
+            client = anthropic.Anthropic(api_key=app_config.ANTHROPIC_API_KEY)
+            context.bot_data["anthropic_client"] = client
+        reply = await asyncio.to_thread(assistant.converse, client, app_config.NLU_MODEL, history, text, tools)
     except Exception:
-        logger.exception("Interpretazione discorsiva del messaggio fallita")
+        logger.exception("Assistente conversazionale non disponibile")
         return False
 
-    if not result.recognized:
-        reason = f" ({result.reason_unclear})" if result.reason_unclear else ""
-        await update.effective_message.reply_text(f"Non ho capito bene{reason}. Puoi riformulare con più dettagli?")
-        return True
+    history = history + [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+    chat["assistant_history"] = history[-CONVERSATION_MAX_MESSAGES:]
+    chat["assistant_last"] = now
 
-    if result.kind == "richiesta_saldo" and result.date:
-        await send_balance_forecast(update, context, result.date)
-        return True
-
-    if result.kind == "previsione" and result.amount_cents is not None and result.date:
-        conn = context.bot_data["conn"]
-        description = result.description or "Previsione"
-        category = categorize(conn, description)
-        add_projection(conn, result.date, result.amount_cents, description, category)
-        suffix = f" [{category}]" if category else ""
-        await update.effective_message.reply_text(
-            f"Previsione registrata: {format_eur(result.amount_cents)} il {result.date} - {description}{suffix}"
-        )
-        return True
-
-    if result.kind == "movimento" and result.amount_cents is not None:
-        description = result.description or "Movimento"
-        source = "satispay" if result.is_satispay else "telegram"
-        counts_toward_balance = 0 if result.is_satispay else 1
-        await record_transaction(
-            update, context, description, result.amount_cents, source, counts_toward_balance, entry_date=result.date
-        )
-        return True
-
-    # Recognized as relevant but missing a piece we can't safely guess (e.g.
-    # "previsione" with no date) -- ask rather than silently dropping it.
-    await update.effective_message.reply_text("Ho capito di cosa parli ma mi manca un dettaglio (importo o data). Puoi essere più preciso?")
+    await update.effective_message.reply_text(reply)
+    for q in tools.follow_ups:
+        await ask_category(update, context, q.transaction_id, q.description, amount_cents=q.amount_cents, date_str=q.date)
     return True
 
 
