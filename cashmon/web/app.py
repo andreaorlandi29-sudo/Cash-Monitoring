@@ -27,6 +27,7 @@ from pathlib import Path
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 from cashmon import db
+from cashmon import report_forecast as rf
 from cashmon.web import charts
 from cashmon.categorizer import CATEGORIES, TRANSFER_CATEGORIES, categorize
 from cashmon.config import BASE_DIR, DB_PATH
@@ -208,128 +209,220 @@ def report_page(query) -> str:
     return page("Report", "".join(body), "report")
 
 
-def _period(months, query):
-    """Returns (dal, al, preset) from the query, defaulting to the last 12 months."""
-    presets = {"3": 3, "6": 6, "12": 12}
+def _timeline(conn):
+    """One record per month: actual months from the report, then the planned
+    months from previsione.csv (to December of the last planned year), with the
+    extraordinary items typed in the bot/app added to their month."""
+    actual = read_csv("riepilogo")
+    if not actual:
+        return [], ""
+    last = actual[-1]["mese"]
+    cash = {}
+    for r in read_csv("cassa"):
+        if r["conto"] != "Conto corrente" or "Deposito" in r["voce"]:
+            continue
+        v = float(r["importo"])
+        c = cash.setdefault(r["mese"], [0.0, 0.0])
+        c[0 if v >= 0 else 1] += abs(v)
+    out = []
+    for r in actual:
+        c = cash.get(r["mese"], [0.0, 0.0])
+        out.append({"mese": r["mese"], "fc": False, "entrate": float(r["entrate"]), "spese": float(r["uscite"]),
+                    "risultato": float(r["risultato"]), "liq": float(r["liquidita_netta"]),
+                    "cc": float(r.get("cc_finale") or 0), "dep": float(r.get("dep_finale") or 0),
+                    "cash_in": c[0], "cash_out": c[1], "plan": None})
+    extras = {}
+    base_end = rf._month_end(last)
+    for row in conn.execute("SELECT date, amount_cents FROM projections WHERE matched_transaction_id IS NULL AND date > ?",
+                            (base_end,)):
+        e = extras.setdefault(row["date"][:7], [0.0, 0.0])
+        e[0 if row["amount_cents"] >= 0 else 1] += abs(row["amount_cents"]) / 100
+    running_extra = 0.0
+    for r in read_csv("previsione"):
+        if r["mese"] <= last:
+            continue
+        pos, neg = extras.get(r["mese"], [0.0, 0.0])
+        running_extra += pos - neg
+        ent = float(r["entrate"]) + pos
+        spe = float(r["spese_competenza"]) + neg
+        out.append({"mese": r["mese"], "fc": True, "entrate": ent, "spese": spe, "risultato": ent - spe,
+                    "liq": float(r["liquidita_netta_prevista"]) + running_extra, "cc": None, "dep": None,
+                    "cash_in": ent, "cash_out": float(r["uscite_cassa"]) + neg, "plan": r, "extra_out": neg})
+    return out, last
+
+
+def _period(all_months, last, query):
+    """(dal, al, preset). Every preset runs to the end of the year, so the
+    projection to December is always in view."""
+    year_end = f"{last[:4]}-12" if f"{last[:4]}-12" in all_months else last
     preset = query.get("p", [""])[0]
-    last = months[-1]
-    if preset in presets:
-        return months[max(0, len(months) - presets[preset])], last, preset
-    if preset == "anno":
-        return next(m for m in months if m[:4] == last[:4]), last, preset
+    months_back = {"3": 3, "6": 6, "12": 12}
+    if preset in months_back:
+        i = all_months.index(last)
+        return all_months[max(0, i - months_back[preset] + 1)], year_end, preset
     if preset == "tutto":
-        return months[0], last, preset
+        return all_months[0], year_end, preset
+    if preset.startswith("y") and preset[1:].isdigit():
+        year = [m for m in all_months if m[:4] == preset[1:]]
+        if year:
+            return year[0], year[-1], preset
     dal = query.get("dal", [""])[0]
     al = query.get("al", [""])[0]
-    if dal in months and al in months:
+    if dal in all_months and al in all_months:
         if dal > al:
             dal, al = al, dal
         return dal, al, ""
-    return months[max(0, len(months) - 12)], last, "12"
+    year = [m for m in all_months if m[:4] == last[:4]]
+    return year[0], year[-1], "y" + last[:4]
 
 
-def charts_page(query) -> str:
-    riepilogo = read_csv("riepilogo")
-    if not riepilogo:
+PLAN_ITEMS = [("mutuo", "Mutuo"), ("rata_auto", "Auto: rata"), ("rata_mba", "Formazione (MBA)"),
+              ("condominio_competenza", "Condominio"), ("energia_competenza", "Energia elettrica"),
+              ("tim", "TIM"), ("fibra", "Fibra Dimensione"), ("assicurazioni", "Assicurazioni"),
+              ("spese_variabili", "Spese variabili (stima)")]
+
+
+def charts_page(conn, query) -> str:
+    timeline, last = _timeline(conn)
+    if not timeline:
         return page("Grafici", "<h1>Grafici</h1><p class='muted'>I dati del report non sono ancora arrivati.</p>", "grafici")
-    months = [r["mese"] for r in riepilogo]
-    dal, al, preset = _period(months, query)
-    sel = [r for r in riepilogo if dal <= r["mese"] <= al]
-    ms = [r["mese"] for r in sel]
-    ce = [r for r in read_csv("conto_economico") if dal <= r["mese"] <= al]
-    spend_cats = sorted({r["categoria"] for r in read_csv("conto_economico") if r["sezione"] == "Uscite"})
+    all_months = [t["mese"] for t in timeline]
+    dal, al, preset = _period(all_months, last, query)
+    sel = [t for t in timeline if dal <= t["mese"] <= al]
+    ms = [t["mese"] for t in sel]
+    fc = [t["fc"] for t in sel]
+    ce_all = read_csv("conto_economico")
+    spend_cats = sorted({r["categoria"] for r in ce_all if r["sezione"] == "Uscite"})
     cat = query.get("cat", [""])[0]
     if cat not in spend_cats:
         cat = ""
 
     def opts(selected):
-        return "".join(f"<option value='{esc(m)}' {'selected' if m == selected else ''}>{esc(month_label(m))}</option>"
-                       for m in months)
+        return "".join(
+            f"<option value='{esc(t['mese'])}' {'selected' if t['mese'] == selected else ''}>"
+            f"{esc(month_label(t['mese']))}{' · previsione' if t['fc'] else ''}</option>" for t in timeline)
     cat_opts = "<option value=''>— nessuna —</option>" + "".join(
         f"<option {'selected' if c == cat else ''}>{esc(c)}</option>" for c in spend_cats)
     cat_q = f"&cat={urllib.parse.quote(cat)}" if cat else ""
+    years = sorted({m[:4] for m in all_months})
+    year_links = "".join(f"<a href='/grafici?p=y{y}{cat_q}' class='{'on' if preset == 'y' + y else ''}'>{y}</a>" for y in years)
     preset_links = "".join(
         f"<a href='/grafici?p={k}{cat_q}' class='{'on' if preset == k else ''}'>{lbl}</a>"
-        for k, lbl in (("3", "3 mesi"), ("6", "6 mesi"), ("12", "12 mesi"), ("anno", f"Anno {months[-1][:4]}"), ("tutto", "Tutto")))
+        for k, lbl in (("3", "Ultimi 3 mesi"), ("6", "6 mesi"), ("12", "12 mesi"), ("tutto", "Tutto")))
     title = month_label(dal) if dal == al else f"{month_label(dal)} – {month_label(al)}"
-    body = [f"""<h1>Grafici</h1><div class='muted'>{esc(title)}</div>
+    fc_note = (f" · consuntivo fino a {month_label(last)}, poi previsione" if any(fc) and not all(fc)
+               else " · tutta previsione" if fc and all(fc) else "")
+    body = [f"""<h1>Grafici</h1><div class='muted'>{esc(title)}{esc(fc_note)}</div>
+<div class="presets years">{year_links}</div><div class="presets">{preset_links}</div>
 <form method="get" action="/grafici" style="margin-top:10px">
 <div class="filters"><div><label for="dal">Dal</label><select id="dal" name="dal" onchange="this.form.submit()">{opts(dal)}</select></div>
 <div><label for="al">Al</label><select id="al" name="al" onchange="this.form.submit()">{opts(al)}</select></div></div>
 <label for="cat">Una categoria mese per mese</label><select id="cat" name="cat" onchange="this.form.submit()">{cat_opts}</select>
-</form><div class="presets">{preset_links}</div>"""]
+</form>"""]
 
-    entrate = [float(r["entrate"]) for r in sel]
-    uscite = [float(r["uscite"]) for r in sel]
-    risultato = [float(r["risultato"]) for r in sel]
-    idx = months.index(dal)
-    start_liq = float(riepilogo[idx - 1]["liquidita_netta"]) if idx > 0 else None
-    end_liq = float(sel[-1]["liquidita_netta"])
-    var_liq = (f"<div class='muted'><span class='{'ok' if end_liq >= start_liq else 'bad'}'>{signed(end_liq - start_liq)}</span> "
+    # year-end projection: always shown, for the year the period ends in
+    year = al[:4]
+    year_end = f"{year}-12"
+    ye = next((t for t in timeline if t["mese"] == year_end), None)
+    if ye is None:
+        ye = timeline[-1] if timeline[-1]["mese"][:4] == year else None
+    proj = ""
+    if ye is not None:
+        label = "Proiezione" if ye["fc"] else "Liquidità netta"
+        prev_year_end = next((t for t in timeline if t["mese"] == f"{int(year) - 1}-12"), None)
+        delta = (f"<div class='muted'><span class='{'ok' if ye['liq'] >= prev_year_end['liq'] else 'bad'}'>"
+                 f"{signed(ye['liq'] - prev_year_end['liq'])}</span> sull'anno</div>") if prev_year_end else ""
+        basis = ("<div class='muted' style='font-size:12px;margin-top:4px'>Ipotesi: stipendio con 13ª e 14ª, mutuo, auto, MBA, "
+                 "condominio, utenze, assicurazioni, 900 € al mese di spese variabili, voci straordinarie inserite.</div>"
+                 if ye["fc"] else "")
+        proj = (f"<div class='card' style='margin-top:12px'><div class='muted'>{label} a fine {year}</div>"
+                f"<div class='big' style='font-size:30px'>{eur(ye['liq'])}</div>{delta}{basis}</div>")
+    body.append(proj)
+
+    entrate = [t["entrate"] for t in sel]
+    spese = [t["spese"] for t in sel]
+    risultato = [t["risultato"] for t in sel]
+    idx = all_months.index(dal)
+    start_liq = timeline[idx - 1]["liq"] if idx > 0 else None
+    end = sel[-1]
+    var_liq = (f"<div class='muted'><span class='{'ok' if end['liq'] >= start_liq else 'bad'}'>{signed(end['liq'] - start_liq)}</span> "
                f"nel periodo</div>") if start_liq is not None else ""
     tot_res = sum(risultato)
-    body.append(f"""<div class="grid" style="margin-top:12px">
+    if ye is not None and end["mese"] == ye["mese"]:
+        # the projection card already shows the end of the period: show where we are today instead
+        now = next(t for t in timeline if t["mese"] == last)
+        fourth = (f"<div class='card'><div class='muted'>Liquidità netta a fine {esc(month_label(last))} (ultimo consuntivo)</div>"
+                  f"<div class='big'>{eur(now['liq'])}</div></div>")
+    else:
+        fourth = (f"<div class='card'><div class='muted'>Liquidità netta a fine periodo{' (prevista)' if end['fc'] else ''}</div>"
+                  f"<div class='big'>{eur(end['liq'])}</div>{var_liq}</div>")
+    body.append(f"""<div class="grid" style="margin-top:10px">
 <div class="card"><div class="muted">Entrate</div><div class="big">{eur(sum(entrate))}</div></div>
-<div class="card"><div class="muted">Spese (competenza)</div><div class="big">{eur(sum(uscite))}</div></div>
+<div class="card"><div class="muted">Spese (competenza)</div><div class="big">{eur(sum(spese))}</div></div>
 <div class="card"><div class="muted">Risultato</div><div class="big {'ok' if tot_res >= 0 else 'bad'}">{signed(tot_res)}</div></div>
-<div class="card"><div class="muted">Liquidità netta a fine periodo</div><div class="big">{eur(end_liq)}</div>{var_liq}</div></div>""")
+{fourth}</div>""")
 
     body.append(charts.columns(
-        "Conto economico mese per mese", ms,
-        [("Entrate", entrate, "--s1"), ("Spese", uscite, "--s2")],
+        "Conto economico mese per mese", ms, [("Entrate", entrate, "--s1"), ("Spese", spese, "--s2")],
         subtitle="Per competenza: una spesa con carta conta nel mese dell'acquisto.",
-        extra_tip=lambda i: f"Risultato: {signed(risultato[i])}"))
+        extra_tip=lambda i: f"Risultato: {signed(risultato[i])}", faded=fc))
     body.append(charts.columns(
         "Risultato del mese", ms, [("Risultato", risultato, "--s1")],
         subtitle="Entrate meno spese. In rosso i mesi in perdita.",
-        color_for=lambda v: "--s1" if v >= 0 else "--neg"))
+        color_for=lambda v: "--s1" if v >= 0 else "--neg", faded=fc))
 
-    totals = {}
-    for r in ce:
-        if r["sezione"] == "Uscite":
-            totals[r["categoria"]] = totals.get(r["categoria"], 0.0) + float(r["importo"])
-    ranked = sorted(((c, v) for c, v in totals.items() if v > 0.5), key=lambda x: -x[1])
-    if ranked:
-        top, rest = ranked[:10], ranked[10:]
-        if rest:
-            top.append((f"Altre ({len(rest)})", sum(v for _, v in rest)))
-        n = len(ms)
-        tips = [f"{c}|{eur(v, 2)} nel periodo|{eur(v / n)} al mese in media" for c, v in top]
-        body.append(charts.hbars("Spese per categoria", top, subtitle=f"Totale del periodo, {n} mes{'e' if n == 1 else 'i'}.", tips=tips))
+    actual_ms = [t["mese"] for t in sel if not t["fc"]]
+    if actual_ms:
+        totals = {}
+        for r in ce_all:
+            if r["sezione"] == "Uscite" and actual_ms[0] <= r["mese"] <= actual_ms[-1]:
+                totals[r["categoria"]] = totals.get(r["categoria"], 0.0) + float(r["importo"])
+        ranked = sorted(((c, v) for c, v in totals.items() if v > 0.5), key=lambda x: -x[1])
+        if ranked:
+            top, rest = ranked[:10], ranked[10:]
+            if rest:
+                top.append((f"Altre ({len(rest)})", sum(v for _, v in rest)))
+            n = len(actual_ms)
+            span = month_label(actual_ms[0]) if n == 1 else f"{month_label(actual_ms[0])} – {month_label(actual_ms[-1])}"
+            tips = [f"{c}|{eur(v, 2)} nel periodo|{eur(v / n)} al mese in media" for c, v in top]
+            body.append(charts.hbars("Spese per categoria", top, subtitle=f"Consuntivo {span}.", tips=tips))
+    else:
+        plan = {}
+        for t in sel:
+            for key, label in PLAN_ITEMS:
+                plan[label] = plan.get(label, 0.0) + float(t["plan"].get(key) or 0)
+            if t.get("extra_out"):
+                plan["Voci straordinarie"] = plan.get("Voci straordinarie", 0.0) + t["extra_out"]
+        items = sorted(((k, v) for k, v in plan.items() if v > 0.5), key=lambda x: -x[1])
+        body.append(charts.hbars("Spese previste per voce", items, color="--s2",
+                                 subtitle="Dalle ipotesi del piano, per competenza."))
 
     if cat:
-        by = {m: 0.0 for m in ms}
-        for r in ce:
-            if r["categoria"] == cat and r["sezione"] == "Uscite":
-                by[r["mese"]] += float(r["importo"])
-        vals = [by[m] for m in ms]
-        avg = sum(vals) / len(vals) if vals else 0
-        body.append(charts.columns(cat, ms, [(cat, vals, "--s1")], subtitle=f"Media {eur(avg)} al mese nel periodo."))
+        act = [t for t in sel if not t["fc"]]
+        if act:
+            by = {t["mese"]: 0.0 for t in act}
+            for r in ce_all:
+                if r["categoria"] == cat and r["sezione"] == "Uscite" and r["mese"] in by:
+                    by[r["mese"]] += float(r["importo"])
+            vals = [by[t["mese"]] for t in act]
+            avg = sum(vals) / len(vals)
+            body.append(charts.columns(cat, [t["mese"] for t in act], [(cat, vals, "--s1")],
+                                       subtitle=f"Media {eur(avg)} al mese. Solo mesi consuntivi: il piano non divide le spese variabili per categoria."))
 
+    balance_series = [(name, vals, color) for name, vals, color in (
+        ("Conto corrente", [t["cc"] for t in sel], "--s1"),
+        ("Deposito", [t["dep"] for t in sel], "--s2"),
+        ("Liquidità netta", [t["liq"] for t in sel], "--s3")) if any(v is not None for v in vals)]
     body.append(charts.lines(
-        "Saldi a fine mese", ms,
-        [("Conto corrente", [float(r["cc_finale"]) for r in sel], "--s1"),
-         ("Deposito", [float(r["dep_finale"]) for r in sel], "--s2"),
-         ("Liquidità netta", [float(r["liquidita_netta"]) for r in sel], "--s3")],
-        subtitle="Liquidità netta = conti + Satispay + Krak − carta Nexi e rate ancora da pagare."))
-
-    cash_in = {m: 0.0 for m in ms}
-    cash_out = {m: 0.0 for m in ms}
-    for r in read_csv("cassa"):
-        if r["conto"] != "Conto corrente" or r["mese"] not in cash_in or "Deposito" in r["voce"]:
-            continue
-        v = float(r["importo"])
-        if v >= 0:
-            cash_in[r["mese"]] += v
-        else:
-            cash_out[r["mese"]] -= v
-    if any(cash_in.values()) or any(cash_out.values()):
-        body.append(charts.columns(
-            "Cassa del conto corrente", ms,
-            [("Entrate di cassa", [cash_in[m] for m in ms], "--s1"), ("Uscite di cassa", [cash_out[m] for m in ms], "--s2")],
-            subtitle="Quando i soldi entrano ed escono davvero dal conto (carta Nexi a 60 giorni, ricariche). "
-                     "Esclusi i giri col conto deposito.",
-            extra_tip=lambda i: f"Netto: {signed(cash_in[ms[i]] - cash_out[ms[i]])}"))
+        "Saldi a fine mese", ms, balance_series,
+        subtitle="Liquidità netta = conti + Satispay + Krak − carta Nexi e rate ancora da pagare. "
+                 "Per i mesi futuri si prevede solo la liquidità netta.", faded=fc))
+    body.append(charts.columns(
+        "Cassa del conto corrente", ms,
+        [("Entrate di cassa", [t["cash_in"] for t in sel], "--s1"), ("Uscite di cassa", [t["cash_out"] for t in sel], "--s2")],
+        subtitle="Quando i soldi entrano ed escono davvero dal conto (carta Nexi a 60 giorni, ricariche). "
+                 "Esclusi i giri col conto deposito.",
+        extra_tip=lambda i: f"Netto: {signed(sel[i]['cash_in'] - sel[i]['cash_out'])}", faded=fc))
     return page("Grafici", "".join(body), "grafici", with_charts=True)
 
 
@@ -469,7 +562,7 @@ def make_app(db_path: str = DB_PATH):
         if path == "/":
             return respond("200 OK", report_page(query))
         if path == "/grafici":
-            return respond("200 OK", charts_page(query))
+            return respond("200 OK", charts_page(conn, query))
         if path == "/nuova":
             return respond("200 OK", form_page(conn))
         if path == "/voci":

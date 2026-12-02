@@ -102,6 +102,12 @@ def _legend(series: Sequence[Tuple[str, str]]) -> str:
     return f"<div class='legend'>{items}</div>"
 
 
+def _fc_note(faded, what: str) -> str:
+    if faded and any(faded):
+        return f"<div class='muted fcnote'>{what} = previsione</div>"
+    return ""
+
+
 def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     head = "".join(f"<th{' class=num' if i else ''}>{esc(h)}</th>" for i, h in enumerate(header))
     body = "".join("<tr>" + "".join(f"<td{' class=num' if i else ''}>{esc(c)}</td>" for i, c in enumerate(r)) + "</tr>"
@@ -114,8 +120,13 @@ def _frame(title: str, subtitle: str, legend: str, svg: str, table: str) -> str:
     return f"<section class='card chart'><h2>{esc(title)}</h2>{sub}{legend}{svg}{table}</section>"
 
 
+def _month_head(ym: str, labels, i, faded) -> str:
+    return f"{labels[i][0]} {ym[:4]}" + (" · previsione" if faded and faded[i] else "")
+
+
 def columns(title: str, months: Sequence[str], series: Sequence[Tuple[str, Sequence[float], str]],
-            subtitle: str = "", color_for: Optional[Callable[[float], str]] = None, extra_tip=None) -> str:
+            subtitle: str = "", color_for: Optional[Callable[[float], str]] = None, extra_tip=None,
+            faded: Optional[Sequence[bool]] = None) -> str:
     """Grouped columns per month. series = [(name, values, css var)]. With
     color_for, a single series is coloured by value (e.g. sign)."""
     h_plot = 170
@@ -152,31 +163,36 @@ def columns(title: str, months: Sequence[str], series: Sequence[Tuple[str, Seque
             fill = color_for(v) if color_for else color
             d = _bar(xs + j * (bw + gap), bw, y(0), y(v))
             if d:
-                parts.append(f"<path d='{d}' style='fill:var({fill})'/>")
+                cls = " class='fc'" if faded and faded[i] else ""
+                parts.append(f"<path{cls} d='{d}' style='fill:var({fill})'/>")
         abbr, year = labels[i]
         if i % step == 0 or year:
             parts.append(f"<text class='tick' x='{x0 + band / 2:.1f}' y='{bottom + 14}' text-anchor='middle'>{abbr}</text>")
         if year:
             parts.append(f"<text class='tick' x='{x0 + band / 2:.1f}' y='{bottom + 27}' text-anchor='middle'>{year}</text>")
-        tip = f"{abbr} {ym[:4]}" + "".join(f"|{name}: {eur(vals[i])}" for name, vals, _ in series)
+        tip = _month_head(ym, labels, i, faded) + "".join(f"|{name}: {eur(vals[i])}" for name, vals, _ in series)
         if extra_tip:
             tip += "|" + extra_tip(i)
         u, h = _band(x0, TOP, band, h_plot, tip)
         under.append(u)
         hits.append(h)
     parts = grid + under + parts + hits + ["</svg>"]
-    legend = _legend([(name, color) for name, _, color in series])
-    rows = [[f"{labels[i][0]} {ym[:4]}"] + [eur(vals[i], 2) for _, vals, _ in series] for i, ym in enumerate(months)]
+    legend = _legend([(name, color) for name, _, color in series]) + _fc_note(faded, "barre chiare")
+    rows = [[_month_head(ym, labels, i, faded)] + [eur(vals[i], 2) for _, vals, _ in series] for i, ym in enumerate(months)]
     return _frame(title, subtitle, legend, "".join(parts), _table(["Mese"] + [s[0] for s in series], rows))
 
 
-def lines(title: str, months: Sequence[str], series: Sequence[Tuple[str, Sequence[float], str]], subtitle: str = "") -> str:
+def lines(title: str, months: Sequence[str], series: Sequence[Tuple[str, Sequence[Optional[float]], str]],
+          subtitle: str = "", faded: Optional[Sequence[bool]] = None) -> str:
+    """Line per series; None = no value that month. Forecast months (faded)
+    continue the line dashed from the last actual point."""
     h_plot = 170
     bottom = TOP + h_plot
     height = bottom + 30
-    all_vals = [v for _, vals, _ in series for v in vals] or [0]
+    all_vals = [v for _, vals, _ in series for v in vals if v is not None] or [0]
     ticks = nice_ticks(min(all_vals), max(all_vals))
     lo, hi = ticks[0], ticks[-1]
+    fc = list(faded) if faded else [False] * len(months)
 
     def y(v):
         return TOP + (hi - v) / (hi - lo) * h_plot
@@ -188,20 +204,24 @@ def lines(title: str, months: Sequence[str], series: Sequence[Tuple[str, Sequenc
     def x(i):
         return LEFT + band * (i + 0.5)
 
-    parts = [f"<svg viewBox='0 0 {W} {height}' role='img' aria-label='{esc(title)}'>"]
+    grid = [f"<svg viewBox='0 0 {W} {height}' role='img' aria-label='{esc(title)}'>"]
     for t in ticks:
         cls = "base" if t == 0 else "grid"
-        parts.append(f"<line class='{cls}' x1='{LEFT}' x2='{W - RIGHT}' y1='{y(t):.1f}' y2='{y(t):.1f}'/>")
-        parts.append(f"<text class='tick' x='{LEFT - 6}' y='{y(t) + 4:.1f}' text-anchor='end'>{tick_label(t, max(abs(lo), abs(hi)))}</text>")
-    grid = parts
-    parts = []
-    under, hits = [], []
+        grid.append(f"<line class='{cls}' x1='{LEFT}' x2='{W - RIGHT}' y1='{y(t):.1f}' y2='{y(t):.1f}'/>")
+        grid.append(f"<text class='tick' x='{LEFT - 6}' y='{y(t) + 4:.1f}' text-anchor='end'>{tick_label(t, max(abs(lo), abs(hi)))}</text>")
+    parts, under, hits = [], [], []
     for name, vals, color in series:
-        pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(vals))
-        if len(vals) > 1:
-            parts.append(f"<polyline class='line' points='{pts}' style='stroke:var({color})'/>")
-        if vals:
-            i = len(vals) - 1
+        actual = [i for i, v in enumerate(vals) if v is not None and not fc[i]]
+        future = [i for i, v in enumerate(vals) if v is not None and fc[i]]
+        if future and actual and actual[-1] < future[0]:
+            future = [actual[-1]] + future
+        for idx, cls in ((actual, "line"), (future, "line fc")):
+            if len(idx) > 1:
+                pts = " ".join(f"{x(i):.1f},{y(vals[i]):.1f}" for i in idx)
+                parts.append(f"<polyline class='{cls}' points='{pts}' style='stroke:var({color})'/>")
+        known = [i for i, v in enumerate(vals) if v is not None]
+        if known:
+            i = known[-1]
             parts.append(f"<circle class='dot' cx='{x(i):.1f}' cy='{y(vals[i]):.1f}' r='4' style='fill:var({color})'/>")
     labels = month_axis(months)
     step = max(1, math.ceil(n / 12))
@@ -211,14 +231,16 @@ def lines(title: str, months: Sequence[str], series: Sequence[Tuple[str, Sequenc
             parts.append(f"<text class='tick' x='{x(i):.1f}' y='{bottom + 14}' text-anchor='middle'>{abbr}</text>")
         if year:
             parts.append(f"<text class='tick' x='{x(i):.1f}' y='{bottom + 27}' text-anchor='middle'>{year}</text>")
-        tip = f"{abbr} {ym[:4]}" + "".join(f"|{name}: {eur(vals[i])}" for name, vals, _ in series)
+        tip = _month_head(ym, labels, i, fc) + "".join(
+            f"|{name}: {eur(vals[i])}" for name, vals, _ in series if vals[i] is not None)
         u, h = _band(LEFT + i * band, TOP, band, h_plot, tip)
         under.append(u)
         hits.append(h)
-    parts = grid + under + parts + hits + ["</svg>"]
-    rows = [[f"{labels[i][0]} {ym[:4]}"] + [eur(vals[i], 2) for _, vals, _ in series] for i, ym in enumerate(months)]
-    return _frame(title, subtitle, _legend([(n_, c) for n_, _, c in series]), "".join(parts),
-                  _table(["Mese"] + [s[0] for s in series], rows))
+    svg = "".join(grid + under + parts + hits + ["</svg>"])
+    rows = [[_month_head(ym, labels, i, fc)] + [eur(vals[i], 2) if vals[i] is not None else "—" for _, vals, _ in series]
+            for i, ym in enumerate(months)]
+    legend = _legend([(n_, c) for n_, _, c in series]) + _fc_note(fc, "linea tratteggiata")
+    return _frame(title, subtitle, legend, svg, _table(["Mese"] + [s[0] for s in series], rows))
 
 
 def hbars(title: str, items: Sequence[Tuple[str, float]], color: str = "--s1", subtitle: str = "",
@@ -260,7 +282,8 @@ CHART_CSS = """
 .chart .grid{stroke:var(--grid);stroke-width:1}.chart .base{stroke:var(--axis);stroke-width:1}
 .chart .tick{font-size:11px;fill:var(--muted)}.chart .lab{font-size:11px;fill:var(--fg)}
 .chart .val{font-size:11px;fill:var(--fg);font-variant-numeric:tabular-nums}
-.chart .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.chart .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.chart .line.fc{stroke-dasharray:5 4}
+.chart path.fc{fill-opacity:.4}.fcnote{font-size:12px;margin-top:2px}
 .chart .dot{stroke:var(--card);stroke-width:2}
 .chart .hit{fill:transparent;cursor:pointer}.chart .hl{fill:transparent}.chart .hl.on{fill:var(--grid)}
 .chart details{margin-top:6px}.chart summary{color:var(--muted);font-size:13px;cursor:pointer}
@@ -272,7 +295,7 @@ border-radius:10px;padding:8px 10px;font-size:13px;line-height:1.4;box-shadow:0 
 .filters{display:grid;grid-template-columns:1fr 1fr;gap:8px}.filters label{margin:0 0 2px}
 .presets{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 .presets a{padding:6px 12px;border:1px solid var(--line);border-radius:999px;color:var(--fg);text-decoration:none;font-size:14px;background:var(--card)}
-.presets a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.presets.years{margin-top:6px}.presets a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 """
 
 # Tap/hover tooltip. Plain text only (textContent), so values can never inject markup.

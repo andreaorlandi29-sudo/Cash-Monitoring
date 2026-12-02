@@ -130,3 +130,34 @@ def test_charts_page_without_report(client, tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "REPORT_DIR", tmp_path / "vuota")
     status, body = client("GET", "/grafici")
     assert status.startswith("200") and "non sono ancora arrivati" in body
+
+
+def test_charts_always_reach_year_end_with_forecast(full_report):
+    d = webapp.REPORT_DIR
+    (d / "previsione.csv").write_text(
+        "mese,entrate,spese_competenza,uscite_cassa,risultato,liquidita_netta_prevista,mutuo,spese_variabili\n"
+        "2026-11,3687.5,2274.13,2573.53,1413.37,14313.37,624,900\n"
+        "2026-12,5900,2274.13,2091.09,3625.87,17939.24,624,900\n"
+        "2027-01,2950,3977.03,4241.2,-1027.03,16912.21,624,900\n"
+    )
+    _, body = full_report("GET", "/grafici")
+    assert "agosto 2026 – dicembre 2026" in body and "poi previsione" in body
+    assert "Proiezione a fine 2026" in body and "17.939 €" in body
+    assert "class='fc'" in body and "barre chiare = previsione" in body
+    _, body = full_report("GET", "/grafici?p=y2027")
+    assert "tutta previsione" in body and "Spese previste per voce" in body
+    assert ">2026<" in body and ">2027<" in body  # year buttons
+
+
+def test_extra_items_change_the_projection(full_report):
+    d = webapp.REPORT_DIR
+    (d / "previsione.csv").write_text(
+        "mese,entrate,spese_competenza,uscite_cassa,risultato,liquidita_netta_prevista\n"
+        "2026-11,3000,2000,2000,1000,13900\n2026-12,3000,2000,2000,1000,14900\n")
+    from cashmon.ledger import add_projection
+    conn = db.connect(full_report.db_path)
+    add_projection(conn, "2026-12-10", -80000, "Dentista")
+    add_projection(conn, "2026-10-05", -15000, "vecchia, già nel report")
+    conn.close()
+    _, body = full_report("GET", "/grafici")
+    assert "14.100 €" in body  # 14.900 - 800; the October item is ignored
