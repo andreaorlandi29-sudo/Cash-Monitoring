@@ -111,6 +111,9 @@ MAX_UNMATCHED_IN_REPLY = 15
 BALANCE_FORECAST_CATEGORY = "Utenze"
 
 logging.basicConfig(level=logging.INFO)
+# httpx logs every request URL at INFO, and Telegram URLs contain the bot token:
+# keep it out of the log files (and stop the log from growing by ~1 line/second).
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 

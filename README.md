@@ -384,3 +384,21 @@ dallo stesso flusso di categorizzazione.
 - Un nuovo template PDF di Findomestic/Nexi potrebbe rompere silenziosamente
   il parser: confronta sempre i totali importati con quelli stampati
   sull'estratto (vedi sopra) dopo il primo import di un nuovo mese.
+
+## Web app privata (iPhone)
+
+`cashmon/web/app.py` è una piccola web app (solo libreria standard) che gira sul Mac mini accanto al bot e usa lo stesso database:
+
+- **Report**: report mensile e previsione, letti da `data/report/*.csv` (scritti dall'aggiornamento mensile).
+- **Nuova voce**: spese ed entrate come dal bot (stesse fonti `telegram`/`satispay`, quindi la riconciliazione con l'estratto conto le tratta allo stesso modo); con una data futura diventa una previsione.
+- **Voci**: movimenti inseriti a mano e previsioni in sospeso, con eliminazione.
+
+Ascolta solo su `127.0.0.1:8787` ed è pubblicata ai soli dispositivi Tailscale con `tailscale serve`; ogni richiesta senza l'header `Tailscale-User-Login` uguale a `WEBAPP_ALLOWED_LOGIN` (nel `.env`) viene rifiutata. Nessun dato è esposto su internet.
+
+Installazione una tantum sul Mac mini:
+
+```bash
+bash ~/Cash-Monitoring/scripts/webapp/install_mac.sh
+```
+
+Lo script crea il LaunchAgent `com.cashmonitoring.webapp`, attiva `tailscale serve`, aggiunge il login Tailscale al `.env` e stampa l'indirizzo `https://<mac>.<tailnet>.ts.net` da aprire sull'iPhone (poi Condividi → Aggiungi alla schermata Home).
