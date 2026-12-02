@@ -86,6 +86,10 @@ def report_forecast(conn: sqlite3.Connection, report_dir, target_date: str) -> d
             result["months"].append((r["mese"], _cents(r["risultato"])))
             result["forecast_date"] = _month_end(r["mese"])
     result["plan_cents"] = sum(c for _, c in result["months"])
+    counted = [r for r in future if _month_end(r["mese"]) <= target_date]
+    if counted and counted[-1].get("liquidita_netta_prevista"):
+        # use the report's own running total, so the cents match exactly
+        result["plan_cents"] = _cents(counted[-1]["liquidita_netta_prevista"]) - result["base_cents"]
 
     rows = conn.execute(
         "SELECT date, description, amount_cents FROM projections "
